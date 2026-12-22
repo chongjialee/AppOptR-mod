@@ -1,0 +1,146 @@
+
+name: AppOptR Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "选择编译平台"
+        required: true
+        type: choice
+        default: aarch64-linux-android
+        options:
+          - aarch64-linux-android
+          - x86_64-linux-android
+
+      profile:
+        description: "编译模式"
+        required: true
+        type: choice
+        default: release
+        options:
+          - release
+          - debug
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build AppOptR
+    runs-on: ubuntu-24.04
+
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      TARGET: ${{ inputs.target }}
+      PROFILE: ${{ inputs.profile }}
+
+    steps:
+      # 1. 拉取源码
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 2. 安装 Android SDK 和 NDK
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager --install "ndk;27.2.12479018"
+
+      # 3. 安装 Rust Stable
+      - name: Setup Rust Stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.target }}
+
+      # 4. 安装 Rust Nightly 和 rust-src
+      - name: Setup Rust Nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      # 5. 安装 eBPF 链接器
+      - name: Install bpf-linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
+
+      # 6. 配置 Android NDK 链接器
+      - name: Configure NDK
+        shell: bash
+        run: |
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          case "$TARGET" in
+            aarch64-linux-android)
+              LINKER="$BIN/aarch64-linux-android34-clang"
+              ;;
+            x86_64-linux-android)
+              LINKER="$BIN/x86_64-linux-android34-clang"
+              ;;
+            *)
+              echo "Unsupported target: $TARGET"
+              exit 1
+              ;;
+          esac
+
+          test -x "$LINKER"
+          echo "CARGO_TARGET_$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')_LINKER=$LINKER" >> "$GITHUB_ENV"
+
+      # 7. 编译 eBPF 内核程序
+      - name: Build eBPF
+        run: |
+          cargo +nightly build \
+            --manifest-path AppOpt-ebpf/Cargo.toml \
+            --target bpfel-unknown-none \
+            -Z build-std=core \
+            --release
+
+      # 8. 编译 Rust 主程序
+      - name: Build AppOpt
+        shell: bash
+        run: |
+          PROFILE_ARGS=()
+          PROFILE_DIR=debug
+
+          if [[ "$PROFILE" == "release" ]]; then
+            PROFILE_ARGS+=(--release)
+            PROFILE_DIR=release
+          fi
+
+          cargo +stable build \
+            --manifest-path AppOpt/Cargo.toml \
+            --target "$TARGET" \
+            "${PROFILE_ARGS[@]}"
+
+      # 9. 整理编译产物
+      - name: Prepare Artifacts
+        shell: bash
+        run: |
+          PROFILE_DIR="$PROFILE"
+          mkdir -p dist
+
+          OUT="dist/AppOptR-${TARGET}-${PROFILE}"
+
+          mkdir -p "$OUT"
+
+          cp "target/$TARGET/$PROFILE_DIR/AppOpt" "$OUT/"
+          cp "target/bpfel-unknown-none/release/AppOpt-ebpf" "$OUT/"
+
+          cp README.md "$OUT/"
+
+          echo "Build completed:"
+          ls -lh "$OUT"
+
+      # 10. 上传编译产物
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppOptR-${{ inputs.target }}-${{ inputs.profile }}
+          path: dist/AppOptR-${{ inputs.target }}-${{ inputs.profile }}/
+          compression-level: 9
+          retention-days: 30
