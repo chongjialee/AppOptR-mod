@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
+use std::path::Path;
 
 use serde_json::{json, Value};
 
@@ -305,15 +306,40 @@ fn rules_json() -> String {
     json!({ "rules": groups }).to_string()
 }
 
-/// 应用别名独立保存，避免改变原规则文件格式
+/// AppOpt 手动设置的别名文件
 const ALIAS_FILE: &str = "./applist_alias.json";
 
-/// 读取应用别名
-fn alias_load() -> BTreeMap<String, String> {
-    fs::read_to_string(ALIAS_FILE)
+/// 从指定文件读取别名
+fn alias_load_from(path: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
         .unwrap_or_default()
+}
+
+/// 读取手动设置的别名
+fn alias_manual_load() -> BTreeMap<String, String> {
+    alias_load_from(Path::new(ALIAS_FILE))
+}
+
+/// 读取应用别名：模块目录优先提供默认别名，手动设置的别名优先级更高
+fn alias_load() -> BTreeMap<String, String> {
+    let config_file = lock_ignore_poison(&CONFIG_FILE).clone();
+
+    // 模块配置文件目录，与当前 applist.conf 所在目录一致
+    let config_dir = Path::new(&config_file)
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+
+    let module_alias_file = config_dir.join("applist_alias.json");
+
+    // 先读取模块提供的默认别名
+    let mut aliases = alias_load_from(&module_alias_file);
+
+    // 再读取 AppOpt 手动设置的别名，覆盖同包名的默认别名
+    aliases.extend(alias_manual_load());
+
+    aliases
 }
 
 /// 保存应用别名
@@ -360,7 +386,7 @@ fn alias_api(req: &Request) -> (u16, String) {
         return err_json(400, "别名过长或含有非法字符");
     }
 
-    let mut aliases = alias_load();
+    let mut aliases = alias_manual_load();
 
     if alias.is_empty() {
         // 别名为空时删除别名
